@@ -17,7 +17,7 @@ It provides a shared structure for role-specific prompts, worktree assignment, t
 SwarmForge is a lightweight, tmux-based orchestration layer that:
 
 - Launches a **config-driven swarm** from a project-local `swarmforge/swarmforge.conf`
-- Creates one tmux session and one Terminal window per configured role
+- Creates one tmux session per configured role and opens them as cmux splits by default on macOS
 - Reads behavior from project-local `swarmforge/<role>.prompt` files plus a layered `swarmforge/constitution.prompt`
 - Supports per-role backends such as `claude`, `codex`, or `pi`
 - Creates a project-local `swarmtools/` directory with notification helpers for the active swarm
@@ -31,8 +31,8 @@ SwarmForge is a lightweight, tmux-based orchestration layer that:
 - **Project-Local Roles** — Each role is defined by `swarmforge/<role>.prompt` in the working tree being orchestrated.
 - **Layered Constitution** — `swarmforge/constitution.prompt` can delegate to subordinate files such as `swarmforge/constitution/project.prompt`, `engineering.prompt`, and `workflow.prompt`.
 - **Backend Selection Per Role** — A role can launch `claude`, `codex`, or `pi`.
-- **Observable Swarm** — Open one Terminal window per role and watch the sessions in real time.
-- **Self-Hosted & Lightweight** — Runs locally in tmux and Terminal with minimal machinery.
+- **Observable Swarm** — Open one cmux split per role by default, or separate Terminal windows when requested.
+- **Self-Hosted & Lightweight** — Runs locally in tmux and your terminal emulator with minimal machinery.
 
 ## Constitution And Roles
 
@@ -91,6 +91,8 @@ You can define as many windows as your project needs. Each `role` maps to a corr
 This lets each project choose its own swarm shape instead of being locked to a fixed set of roles.
 
 The first window in the config is the cleanup window. SwarmForge attaches shutdown cleanup to that window's launch command and falls back to that tmux session when Terminal automation is unavailable.
+
+By default, SwarmForge opens a cmux workspace with one split per tmux session when the `cmux` CLI is available. Set `SWARMFORGE_LAUNCHER=terminal` to use separate macOS Terminal windows instead, or `SWARMFORGE_LAUNCHER=cmux` to require cmux.
 
 When SwarmForge opens Terminal windows, it also starts a small window watchdog:
 

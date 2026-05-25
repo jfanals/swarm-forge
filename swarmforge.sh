@@ -23,6 +23,7 @@ STATE_DIR="$WORKING_DIR/.swarmforge"
 WINDOW_IDS_FILE="$STATE_DIR/window-ids"
 WINDOW_STATE_FILE="$STATE_DIR/windows.tsv"
 WINDOW_WATCHDOG_LOG="$STATE_DIR/window-watchdog.log"
+CMUX_STATE_FILE="$STATE_DIR/cmux.tsv"
 SESSIONS_FILE="$STATE_DIR/sessions.tsv"
 PROMPTS_DIR="$STATE_DIR/prompts"
 TMUX_SOCKET_DIR="/private/tmp/swarmforge-${UID}"
@@ -99,7 +100,7 @@ ensure_runtime_git_excludes() {
 }
 
 initialize_git_repo() {
-  if [[ -d "$WORKING_DIR/.git" ]]; then
+  if git -C "$WORKING_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     return
   fi
 
@@ -120,6 +121,10 @@ remove_nonessential_clone_files() {
   fi
 
   if [[ -d "$STATE_DIR" ]]; then
+    return
+  fi
+
+  if git -C "$WORKING_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     return
   fi
 
@@ -342,9 +347,7 @@ fi
 
 tmux -S "$TMUX_SOCKET" send-keys -t "${TARGET_SESSION}:0.0" -l -- "$MESSAGE"
 sleep 0.15
-tmux -S "$TMUX_SOCKET" send-keys -t "${TARGET_SESSION}:0.0" C-m
-sleep 0.05
-tmux -S "$TMUX_SOCKET" send-keys -t "${TARGET_SESSION}:0.0" C-j
+tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET_SESSION" Enter
 EOF
 
   chmod +x "$SWARM_TOOLS_DIR/notify-agent.sh"
@@ -457,7 +460,7 @@ launch_role() {
     launch_cmd+=" >/dev/null 2>&1 &!; exit \$exit_code"
   fi
 
-  tmux -S "$TMUX_SOCKET" send-keys -t "${session}:${display}.0" "$launch_cmd" Enter
+  tmux -S "$TMUX_SOCKET" send-keys -t "$session" "$launch_cmd" Enter
   echo -e "  ${CYAN}[${display}]${RESET} started in session ${session}"
 }
 
@@ -473,6 +476,107 @@ tell application "Terminal"
   return id of front window
 end tell
 EOF
+}
+
+open_terminal_windows() {
+  local i window_id
+
+  : > "$WINDOW_IDS_FILE"
+  : > "$WINDOW_STATE_FILE"
+  for (( i = 1; i <= ${#ROLES[@]}; i++ )); do
+    window_id="$(open_terminal_window "${SESSIONS[$i]}" "SwarmForge ${DISPLAY_NAMES[$i]}")"
+    echo "$window_id" >> "$WINDOW_IDS_FILE"
+    printf '%s\t%s\t%s\t%s\n' \
+      "$i" \
+      "$window_id" \
+      "${SESSIONS[$i]}" \
+      "SwarmForge ${DISPLAY_NAMES[$i]}" >> "$WINDOW_STATE_FILE"
+  done
+  nohup "$SCRIPT_DIR/swarm-window-watchdog.sh" \
+    "$WINDOW_STATE_FILE" \
+    "$WINDOW_IDS_FILE" \
+    "$CLEANUP_OWNER_INDEX" \
+    "$TMUX_SOCKET" \
+    "$WORKING_DIR" > "$WINDOW_WATCHDOG_LOG" 2>&1 &
+}
+
+cmux_available() {
+  has_command cmux && cmux ping >/dev/null 2>&1
+}
+
+cmux_attach_command() {
+  local session="$1"
+  echo "cd ${(q)WORKING_DIR} && exec tmux -S ${(q)TMUX_SOCKET} attach-session -t ${(q)session}"
+}
+
+extract_cmux_ref() {
+  local kind="$1"
+  local output="$2"
+  local token
+
+  for token in ${(z)output}; do
+    if [[ "$token" == "${kind}:"* ]]; then
+      echo "$token"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+cmux_split_direction_for_index() {
+  local index="$1"
+  if (( index % 2 == 0 )); then
+    echo "right"
+  else
+    echo "down"
+  fi
+}
+
+open_cmux_workspace() {
+  local workspace_title="SwarmForge ${WORKING_DIR:t}"
+  local workspace_ref=""
+  local output=""
+  local session title command surface_ref direction
+  local i
+
+  : > "$CMUX_STATE_FILE"
+
+  session="${SESSIONS[1]}"
+  title="SwarmForge ${DISPLAY_NAMES[1]}"
+  command="$(cmux_attach_command "$session")"
+  output="$(cmux new-workspace --name "$workspace_title" --cwd "$WORKING_DIR" --command "$command" --focus true)"
+  workspace_ref="$(extract_cmux_ref workspace "$output")"
+
+  if [[ -z "$workspace_ref" ]]; then
+    echo -e "${RED}Error:${RESET} Could not determine cmux workspace from: $output" >&2
+    return 1
+  fi
+
+  cmux rename-tab --workspace "$workspace_ref" "$title" >/dev/null 2>&1 || true
+  printf '%s\t%s\t%s\t%s\n' "1" "$workspace_ref" "$session" "$title" >> "$CMUX_STATE_FILE"
+
+  for (( i = 2; i <= ${#SESSIONS[@]}; i++ )); do
+    session="${SESSIONS[$i]}"
+    title="SwarmForge ${DISPLAY_NAMES[$i]}"
+    command="$(cmux_attach_command "$session")"
+    direction="$(cmux_split_direction_for_index "$i")"
+
+    output="$(cmux new-pane --type terminal --direction "$direction" --workspace "$workspace_ref" --focus true)"
+    surface_ref="$(extract_cmux_ref surface "$output")"
+
+    if [[ -z "$surface_ref" ]]; then
+      echo -e "${RED}Error:${RESET} Could not determine cmux surface from: $output" >&2
+      return 1
+    fi
+
+    cmux rename-tab --workspace "$workspace_ref" --surface "$surface_ref" "$title" >/dev/null 2>&1 || true
+    cmux send --workspace "$workspace_ref" --surface "$surface_ref" "$command\\n" >/dev/null
+    printf '%s\t%s\t%s\t%s\t%s\n' "$i" "$workspace_ref" "$surface_ref" "$session" "$title" >> "$CMUX_STATE_FILE"
+  done
+
+  cmux select-workspace --workspace "$workspace_ref" >/dev/null 2>&1 || true
+  echo "$workspace_ref"
 }
 
 choose_cleanup_owner() {
@@ -528,26 +632,39 @@ echo -e "${GREEN}Tip: Use $WORKING_DIR/swarmtools/notify-agent.sh <role-or-index
 echo -e "${GREEN}Tip: Reattach manually with 'tmux -S $TMUX_SOCKET attach-session -t <session-name>' if needed.${RESET}"
 echo ""
 
-if has_command osascript; then
-  echo -e "Opening separate Terminal windows for each session..."
-  : > "$WINDOW_IDS_FILE"
-  : > "$WINDOW_STATE_FILE"
-  for (( i = 1; i <= ${#ROLES[@]}; i++ )); do
-    window_id="$(open_terminal_window "${SESSIONS[$i]}" "SwarmForge ${DISPLAY_NAMES[$i]}")"
-    echo "$window_id" >> "$WINDOW_IDS_FILE"
-    printf '%s\t%s\t%s\t%s\n' \
-      "$i" \
-      "$window_id" \
-      "${SESSIONS[$i]}" \
-      "SwarmForge ${DISPLAY_NAMES[$i]}" >> "$WINDOW_STATE_FILE"
-  done
-  nohup "$SCRIPT_DIR/swarm-window-watchdog.sh" \
-    "$WINDOW_STATE_FILE" \
-    "$WINDOW_IDS_FILE" \
-    "$CLEANUP_OWNER_INDEX" \
-    "$TMUX_SOCKET" \
-    "$WORKING_DIR" > "$WINDOW_WATCHDOG_LOG" 2>&1 &
-else
-  echo -e "${YELLOW}osascript not found; attaching current shell to '${SESSIONS[$CLEANUP_OWNER_INDEX]}' instead.${RESET}"
-  tmux -S "$TMUX_SOCKET" attach-session -t "${SESSIONS[$CLEANUP_OWNER_INDEX]}"
-fi
+case "${SWARMFORGE_LAUNCHER:-auto}" in
+  cmux)
+    if ! cmux_available; then
+      echo -e "${RED}Error:${RESET} SWARMFORGE_LAUNCHER=cmux but cmux is unavailable."
+      exit 1
+    fi
+    echo -e "Opening cmux workspace with one split per session..."
+    cmux_workspace_ref="$(open_cmux_workspace)"
+    echo -e "${GREEN}cmux workspace:${RESET} ${cmux_workspace_ref}"
+    ;;
+  terminal)
+    if ! has_command osascript; then
+      echo -e "${RED}Error:${RESET} SWARMFORGE_LAUNCHER=terminal but osascript is unavailable."
+      exit 1
+    fi
+    echo -e "Opening separate Terminal windows for each session..."
+    open_terminal_windows
+    ;;
+  auto)
+    if cmux_available; then
+      echo -e "Opening cmux workspace with one split per session..."
+      cmux_workspace_ref="$(open_cmux_workspace)"
+      echo -e "${GREEN}cmux workspace:${RESET} ${cmux_workspace_ref}"
+    elif has_command osascript; then
+      echo -e "cmux unavailable; opening separate Terminal windows for each session..."
+      open_terminal_windows
+    else
+      echo -e "${YELLOW}cmux and osascript unavailable; attaching current shell to '${SESSIONS[$CLEANUP_OWNER_INDEX]}' instead.${RESET}"
+      tmux -S "$TMUX_SOCKET" attach-session -t "${SESSIONS[$CLEANUP_OWNER_INDEX]}"
+    fi
+    ;;
+  *)
+    echo -e "${RED}Error:${RESET} Unsupported SWARMFORGE_LAUNCHER='${SWARMFORGE_LAUNCHER}'. Use auto, cmux, or terminal."
+    exit 1
+    ;;
+esac

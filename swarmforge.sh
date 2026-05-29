@@ -467,9 +467,15 @@ else
   MESSAGE="$*"
 fi
 
-tmux -S "$TMUX_SOCKET" send-keys -t "${TARGET_SESSION}:0.0" -l -- "$MESSAGE"
+TARGET_PANE="$(tmux -S "$TMUX_SOCKET" list-panes -t "$TARGET_SESSION" -F '#{pane_id}' | head -n 1)"
+if [[ -z "$TARGET_PANE" ]]; then
+  echo "No pane found for target session: $TARGET_SESSION" >&2
+  exit 1
+fi
+
+tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET_PANE" -l -- "$MESSAGE"
 sleep 0.15
-tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET_SESSION" Enter
+tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET_PANE" Enter
 EOF
 
   chmod +x "$SWARM_TOOLS_DIR/notify-agent.sh"

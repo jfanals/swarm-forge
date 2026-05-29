@@ -64,6 +64,8 @@ ensure_initial_gitignore() {
 swarmtools/
 logs/
 agent_context/
+tmp/
+pending-messages/
 EOF
     return
   fi
@@ -74,6 +76,14 @@ EOF
 
   if ! grep -qx 'agent_context/' "$gitignore_file"; then
     echo 'agent_context/' >> "$gitignore_file"
+  fi
+
+  if ! grep -qx 'tmp/' "$gitignore_file"; then
+    echo 'tmp/' >> "$gitignore_file"
+  fi
+
+  if ! grep -qx 'pending-messages/' "$gitignore_file"; then
+    echo 'pending-messages/' >> "$gitignore_file"
   fi
 
   if ! grep -qx '.swarmforge/' "$gitignore_file"; then
@@ -135,7 +145,7 @@ ensure_runtime_git_excludes() {
   touch "$exclude_file"
 
   local pattern
-  for pattern in ".swarmforge/" ".worktrees/" "swarmtools/" "logs/" "agent_context/"; do
+  for pattern in ".swarmforge/" ".worktrees/" "swarmtools/" "logs/" "agent_context/" "tmp/" "pending-messages/"; do
     if ! grep -qx "$pattern" "$exclude_file"; then
       echo "$pattern" >> "$exclude_file"
     fi

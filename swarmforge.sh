@@ -31,6 +31,10 @@ PROJECT_SOCKET_ID="$(printf '%s' "$WORKING_DIR" | cksum)"
 PROJECT_SOCKET_ID="${PROJECT_SOCKET_ID%% *}"
 TMUX_SOCKET="$TMUX_SOCKET_DIR/$PROJECT_SOCKET_ID.sock"
 TMUX_SOCKET_FILE="$STATE_DIR/tmux-socket"
+BRANCH_STATE_FILE="$STATE_DIR/branch.tsv"
+ROLE_WORKTREES_FILE="$STATE_DIR/role-worktrees.tsv"
+SWARM_SESSION_BRANCH=""
+SWARM_SESSION_SLUG=""
 
 typeset -a ROLES=()
 typeset -a AGENTS=()
@@ -83,6 +87,45 @@ EOF
   if ! grep -qx 'swarmtools/' "$gitignore_file"; then
     echo 'swarmtools/' >> "$gitignore_file"
   fi
+}
+
+ensure_swarm_session_branch() {
+  local mode="${SWARMFORGE_BRANCH_MODE:-session}"
+  local dirty_policy="${SWARMFORGE_DIRTY_POLICY:-strict}"
+  local prefix="${SWARMFORGE_BRANCH_PREFIX:-swarmforge}"
+  local timestamp branch_name base_branch base_commit suffix=0
+
+  if [[ "$mode" == "off" || "$mode" == "none" ]]; then
+    SWARM_SESSION_BRANCH="$(git -C "$WORKING_DIR" branch --show-current)"
+    SWARM_SESSION_SLUG="${SWARM_SESSION_BRANCH//\//-}"
+    return
+  fi
+
+  if [[ "$dirty_policy" == "strict" && -n "$(git -C "$WORKING_DIR" status --porcelain)" ]]; then
+    echo -e "${RED}Error:${RESET} Working tree is dirty. Commit/stash changes or set SWARMFORGE_DIRTY_POLICY=carry before launching."
+    exit 1
+  fi
+
+  timestamp="$(date +%Y%m%d-%H%M%S)"
+  branch_name="$prefix/$timestamp"
+  while git -C "$WORKING_DIR" rev-parse --verify --quiet "refs/heads/$branch_name" >/dev/null; do
+    suffix=$((suffix + 1))
+    branch_name="$prefix/$timestamp-$suffix"
+  done
+
+  base_branch="$(git -C "$WORKING_DIR" branch --show-current)"
+  base_commit="$(git -C "$WORKING_DIR" rev-parse HEAD)"
+  git -C "$WORKING_DIR" switch -c "$branch_name" >/dev/null
+  SWARM_SESSION_BRANCH="$branch_name"
+  SWARM_SESSION_SLUG="${branch_name//\//-}"
+
+  mkdir -p "$STATE_DIR"
+  {
+    printf 'session_branch\t%s\n' "$SWARM_SESSION_BRANCH"
+    printf 'base_branch\t%s\n' "$base_branch"
+    printf 'base_commit\t%s\n' "$base_commit"
+    printf 'created_at\t%s\n' "$timestamp"
+  } > "$BRANCH_STATE_FILE"
 }
 
 ensure_runtime_git_excludes() {
@@ -245,7 +288,8 @@ parse_config() {
 
 write_sessions_file() {
   : > "$SESSIONS_FILE"
-  local i
+  : > "$ROLE_WORKTREES_FILE"
+  local i branch_name
   for (( i = 1; i <= ${#ROLES[@]}; i++ )); do
     printf '%s\t%s\t%s\t%s\t%s\n' \
       "$i" \
@@ -253,6 +297,16 @@ write_sessions_file() {
       "${SESSIONS[$i]}" \
       "${DISPLAY_NAMES[$i]}" \
       "${AGENTS[$i]}" >> "$SESSIONS_FILE"
+
+    branch_name="$SWARM_SESSION_BRANCH"
+    if [[ "${WORKTREE_NAMES[$i]}" != "none" && "${WORKTREE_NAMES[$i]}" != "master" ]]; then
+      branch_name="$SWARM_SESSION_SLUG-${WORKTREE_NAMES[$i]}"
+    fi
+    printf '%s\t%s\t%s\t%s\n' \
+      "${ROLES[$i]}" \
+      "${WORKTREE_NAMES[$i]}" \
+      "${WORKTREE_PATHS[$i]}" \
+      "$branch_name" >> "$ROLE_WORKTREES_FILE"
   done
 }
 
@@ -264,6 +318,64 @@ check_helper_scripts() {
       exit 1
     fi
   done
+}
+
+write_handoff_script() {
+  cat > "$SWARM_TOOLS_DIR/handoff-agent.sh" <<'EOF'
+#!/usr/bin/env zsh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="${SCRIPT_DIR:h}"
+ROLE_WORKTREES_FILE="$PROJECT_DIR/.swarmforge/role-worktrees.tsv"
+NOTIFY="$SCRIPT_DIR/notify-agent.sh"
+
+if [[ $# -lt 3 ]]; then
+  echo "Usage: handoff-agent.sh <from-role> <to-role> <message-file>" >&2
+  exit 1
+fi
+
+FROM_ROLE="${1:l}"
+TO_ROLE="${2:l}"
+MESSAGE_FILE="$3"
+
+if [[ ! -f "$ROLE_WORKTREES_FILE" ]]; then
+  echo "Role worktree file not found: $ROLE_WORKTREES_FILE" >&2
+  exit 1
+fi
+if [[ ! -f "$MESSAGE_FILE" ]]; then
+  echo "Message file not found: $MESSAGE_FILE" >&2
+  exit 1
+fi
+
+lookup_role() {
+  local wanted="${1:l}"
+  local role worktree path branch
+  while IFS=$'\t' read -r role worktree path branch; do
+    if [[ "${role:l}" == "$wanted" ]]; then
+      printf '%s\t%s\t%s\n' "$role" "$path" "$branch"
+      return 0
+    fi
+  done < "$ROLE_WORKTREES_FILE"
+  return 1
+}
+
+FROM_INFO="$(lookup_role "$FROM_ROLE")" || { echo "Unknown from-role: $FROM_ROLE" >&2; exit 1; }
+TO_INFO="$(lookup_role "$TO_ROLE")" || { echo "Unknown to-role: $TO_ROLE" >&2; exit 1; }
+IFS=$'\t' read -r _ FROM_PATH FROM_BRANCH <<< "$FROM_INFO"
+IFS=$'\t' read -r _ TO_PATH TO_BRANCH <<< "$TO_INFO"
+FROM_COMMIT="$(git -C "$FROM_PATH" rev-parse HEAD)"
+
+if [[ -n "$(git -C "$TO_PATH" status --porcelain)" ]]; then
+  echo "Target role worktree is dirty: $TO_ROLE ($TO_PATH)" >&2
+  exit 1
+fi
+
+git -C "$TO_PATH" fetch "$FROM_PATH" "$FROM_BRANCH" >/dev/null 2>&1 || true
+git -C "$TO_PATH" merge --ff-only "$FROM_COMMIT"
+"$NOTIFY" "$TO_ROLE" --file "$MESSAGE_FILE"
+EOF
+  chmod +x "$SWARM_TOOLS_DIR/handoff-agent.sh"
 }
 
 write_notify_script() {
@@ -359,22 +471,26 @@ prepare_workspace() {
   check_helper_scripts
   write_sessions_file
   write_notify_script
+  write_handoff_script
 }
 
 write_worktree_notify_wrapper() {
   local worktree_path="$1"
   local wrapper_dir="$worktree_path/swarmtools"
-  local wrapper="$wrapper_dir/notify-agent.sh"
-  local canonical_notify="$SWARM_TOOLS_DIR/notify-agent.sh"
+  local wrapper canonical
 
   mkdir -p "$wrapper_dir"
-  {
-    echo '#!/usr/bin/env zsh'
-    echo 'set -euo pipefail'
-    printf 'CANONICAL_NOTIFY_AGENT=%q\n' "$canonical_notify"
-    echo 'exec "$CANONICAL_NOTIFY_AGENT" "$@"'
-  } > "$wrapper"
-  chmod +x "$wrapper"
+  for helper in notify-agent.sh handoff-agent.sh; do
+    wrapper="$wrapper_dir/$helper"
+    canonical="$SWARM_TOOLS_DIR/$helper"
+    {
+      echo '#!/usr/bin/env zsh'
+      echo 'set -euo pipefail'
+      printf 'CANONICAL_SWARMFORGE_HELPER=%q\n' "$canonical"
+      echo 'exec "$CANONICAL_SWARMFORGE_HELPER" "$@"'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+  done
 }
 
 prepare_worktrees() {
@@ -382,14 +498,20 @@ prepare_worktrees() {
   for (( i = 1; i <= ${#ROLES[@]}; i++ )); do
     worktree_name="${WORKTREE_NAMES[$i]}"
     worktree_path="${WORKTREE_PATHS[$i]}"
-    branch_name="swarmforge-${worktree_name}"
+    branch_name="$SWARM_SESSION_SLUG-${worktree_name}"
 
     if [[ "$worktree_name" == "none" || "$worktree_name" == "master" ]]; then
       continue
     fi
 
     if [[ ! -e "$worktree_path/.git" && ! -d "$worktree_path/.git" ]]; then
-      git -C "$WORKING_DIR" worktree add --force -B "$branch_name" "$worktree_path" HEAD >/dev/null
+      git -C "$WORKING_DIR" worktree add --force -B "$branch_name" "$worktree_path" "$SWARM_SESSION_BRANCH" >/dev/null
+    else
+      if [[ -n "$(git -C "$worktree_path" status --porcelain)" ]]; then
+        echo -e "${RED}Error:${RESET} Existing worktree is dirty: $worktree_path"
+        exit 1
+      fi
+      git -C "$worktree_path" switch -C "$branch_name" "$SWARM_SESSION_BRANCH" >/dev/null
     fi
 
     write_worktree_notify_wrapper "$worktree_path"
@@ -423,6 +545,8 @@ write_agent_instruction_file() {
   cat > "$prompt_file" <<EOF
 Read swarmforge/constitution.prompt, then read every file it refers to recursively, and obey all of those instructions.
 Read swarmforge/${role}.prompt, then read every file it refers to recursively, and follow all of those instructions.
+SwarmForge has already created a timestamped session branch and assigned role branches/worktrees. Do not work on main/master.
+All agents are started together, but work proceeds serially. Do not begin role work merely because you were launched. Wait for either direct human chat in your session or a handoff delivered through ./swarmtools/notify-agent.sh. If you are not the specifier, expect your first real task to arrive by handoff.
 EOF
 }
 
@@ -588,6 +712,7 @@ check_dependency git
 remove_nonessential_clone_files
 initialize_git_repo
 ensure_runtime_git_excludes
+ensure_swarm_session_branch
 parse_config
 check_backend_dependencies
 prepare_workspace
